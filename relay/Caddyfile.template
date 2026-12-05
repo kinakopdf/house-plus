@@ -9,6 +9,15 @@
 #   /.well-known/assetlinks.json と /wake は静的ファイルとして配信し、
 #   それ以外は全部 relay.py (127.0.0.1:18797) へ中継する。
 #   証明書は Caddy が Let's Encrypt から自動で取得・更新する。
+#
+# 注意（X-Forwarded-For について）:
+#   relay.py はレート制限の判定に、X-Forwarded-For の末尾の値
+#   （＝この Caddy が付けた実際の接続元アドレス）を使います。
+#   reverse_proxy が付けるこのヘッダーの扱いは変えないでください。
+#   また relay.py は必ず Caddy の後ろに置き、外部から直接届く場所
+#   (0.0.0.0 等) で待ち受けさせないでください。別のプロキシに
+#   替える場合は、プロキシ側で X-Forwarded-For を上書き・正規化
+#   する設定にしてください。
 
 YOUR_DOMAIN {
     @assetlinks path /.well-known/assetlinks.json
