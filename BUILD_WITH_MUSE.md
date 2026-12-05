@@ -105,8 +105,19 @@ Android アプリ「ハウス＋」の中のリンクブラウザ
 2. **Android SDK の最小セット**：`~/workspace/tools/android-sdk/` に次を配置してください。
    - `platforms/android-34/`（Android SDK Platform 34）
    - `build-tools/34.0.0/`（Android SDK Build-Tools 34.0.0）
-   - 取得元は Google 公式 https://dl.google.com/android/repository/ です。
-     sdkmanager が使える環境では `sdkmanager "platforms;android-34" "build-tools;34.0.0"` で構いません。
+   - 取得元は Google 公式です。まずコマンドラインツール
+     https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+     を取得して展開し、その中の `sdkmanager` で
+     `sdkmanager "platforms;android-34" "build-tools;34.0.0"` と入れると、
+     必要な2つがそろいます。
+   - sdkmanager を使わず zip を直接置く場合は、次の2ファイルを取得して展開し、
+     中身を上記のフォルダ構成（`platforms/android-34/`、`build-tools/34.0.0/`）に
+     なるよう配置してください。
+     - https://dl.google.com/android/repository/platform-34-ext7_r03.zip
+     - https://dl.google.com/android/repository/build-tools_r34-linux.zip
+   - 注意：`https://dl.google.com/android/repository/` を直接開くと 404 に
+     なります（一覧ページは用意されていない、Google 側の仕様です）。
+     取得は上記の個別ファイルの URL から行ってください。
 
 ---
 
