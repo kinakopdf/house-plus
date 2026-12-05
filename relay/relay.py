@@ -10,15 +10,26 @@ its WebView, and posts results back. The device normally holds a WebSocket
 (/device/v1/ws) open and commands are pushed over it; the original HTTP
 long-poll (/device/v1/poll) stays as a fallback. In-memory only; restart
 clears state. Standard library only.
+
+Hardening (2026-12-05 audit fixes):
+  - Token comparison uses hmac.compare_digest.
+  - Repeated auth failures from one source IP are rate-limited (429).
+  - Size caps on the command queue, stored results, request bodies and
+    WebSocket frames.
+  - /agent/v1/title refuses to fetch loopback / private / link-local /
+    reserved addresses (SSRF guard), including redirect targets.
 """
 import base64
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import socket
 import struct
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,11 +52,38 @@ _queue = []          # list of command dicts waiting for the device
 _results = {}        # id -> {"status": ..., "data": ...}
 MAX_RESULT_AGE = 7200  # seconds (results must survive phone-side delays)
 
+# Size caps
+MAX_QUEUE = 100            # pending commands
+MAX_RESULTS = 200          # stored result entries (oldest dropped first)
+MAX_BODY = 10_000_000      # request body bytes (screenshots are base64 JPEGs)
+MAX_WS_FRAME = 10_000_000  # single WebSocket message bytes
 
-def cleanup():
+# Auth-failure rate limit (loose on purpose: normal app reconnects and
+# polling with a valid token never trip it)
+FAIL_WINDOW = 300     # count failures within 5 minutes
+FAIL_LIMIT = 10       # ... 10 failures ...
+BLOCK_SECONDS = 600   # ... block the source IP for 10 minutes (429)
+_fail_lock = threading.Lock()
+_auth_failures = {}   # ip -> [timestamps]
+_auth_blocked = {}    # ip -> blocked-until timestamp
+
+
+def _trim_results_locked():
+    """Caller must hold _lock. Drops expired results, then the oldest
+    ones beyond MAX_RESULTS."""
     now = time.time()
     for k in [k for k, v in _results.items() if now - v["ts"] > MAX_RESULT_AGE]:
         del _results[k]
+    excess = len(_results) - MAX_RESULTS
+    if excess > 0:
+        oldest = sorted(_results.items(), key=lambda kv: kv[1]["ts"])[:excess]
+        for k, _v in oldest:
+            del _results[k]
+
+
+def cleanup():
+    with _lock:
+        _trim_results_locked()
 
 
 def store_result(body):
@@ -58,6 +96,54 @@ def store_result(body):
             "data": body.get("data"),
             "ts": time.time(),
         }
+        _trim_results_locked()
+
+
+# ---------------- SSRF guard for /agent/v1/title ----------------
+
+class _ForbiddenHost(Exception):
+    pass
+
+
+def _validate_public_url(url):
+    """Returns None if the URL may be fetched, else an error string.
+    Only http/https, and every address the host resolves to must be a
+    public (routable) address."""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return "bad url"
+    if u.scheme not in ("http", "https"):
+        return "only http/https allowed"
+    host = u.hostname
+    if not host:
+        return "host required"
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except Exception as e:
+        return "cannot resolve host: %s" % e
+    if not infos:
+        return "cannot resolve host"
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return "bad address: %s" % ip_str
+        if (ip.is_loopback or ip.is_private or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return "forbidden address: %s" % ip_str
+    return None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every redirect target with the same SSRF rules."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        err = _validate_public_url(newurl)
+        if err:
+            raise _ForbiddenHost("redirect blocked: %s" % err)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 # ---------------- WebSocket (RFC 6455, minimal) ----------------
@@ -118,12 +204,61 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _client_ip(self):
+        # Behind Caddy (the only way in), the real client is the last
+        # X-Forwarded-For entry, appended by Caddy itself.
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[-1].strip()
+        return self.client_address[0]
+
     def _auth(self, token):
-        return self.headers.get("Authorization", "") == "Bearer " + token
+        return hmac.compare_digest(
+            self.headers.get("Authorization", ""), "Bearer " + token)
+
+    def _is_blocked(self, ip):
+        now = time.time()
+        with _fail_lock:
+            until = _auth_blocked.get(ip)
+            if until and until > now:
+                return True
+            if until:
+                del _auth_blocked[ip]
+            return False
+
+    def _note_auth_failure(self, ip):
+        now = time.time()
+        with _fail_lock:
+            lst = [t for t in _auth_failures.get(ip, [])
+                   if now - t < FAIL_WINDOW]
+            lst.append(now)
+            if len(lst) >= FAIL_LIMIT:
+                _auth_blocked[ip] = now + BLOCK_SECONDS
+                _auth_failures.pop(ip, None)
+            else:
+                _auth_failures[ip] = lst
+
+    def _note_auth_success(self, ip):
+        with _fail_lock:
+            _auth_failures.pop(ip, None)
+
+    def _guard(self, token):
+        """Rate-limit + auth gate. Responds and returns False when the
+        request must not proceed."""
+        ip = self._client_ip()
+        if self._is_blocked(ip):
+            self._json(429, {"error": "too many failed attempts"})
+            return False
+        if not self._auth(token):
+            self._note_auth_failure(ip)
+            self._json(401, {"error": "unauthorized"})
+            return False
+        self._note_auth_success(ip)
+        return True
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0 or n > 2_000_000:
+        if n <= 0 or n > MAX_BODY:
             return {}
         try:
             return json.loads(self.rfile.read(n) or b"{}")
@@ -141,15 +276,21 @@ class Handler(BaseHTTPRequestHandler):
             url = (qs.get("url") or [""])[0]
             if not url:
                 return self._json(400, {"error": "url required"})
+            err = _validate_public_url(url)
+            if err:
+                return self._json(403, {"error": err})
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=15) as r:
+                opener = urllib.request.build_opener(_SafeRedirectHandler())
+                with opener.open(req, timeout=15) as r:
                     html = r.read(2_000_000).decode("utf-8", "replace")
                     final = r.geturl()
                 import re
                 m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
                 title = (m.group(1).strip() if m else "")
                 return self._json(200, {"title": title, "final_url": final})
+            except _ForbiddenHost as e:
+                return self._json(403, {"error": str(e)})
             except Exception as e:
                 return self._json(502, {"error": str(e)})
         if path == "/agent/v1/result":
@@ -170,8 +311,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "unknown op"})
             cid = uuid.uuid4().hex[:12]
             with _cond:
+                if len(_queue) >= MAX_QUEUE:
+                    return self._json(429, {"error": "queue full"})
                 _queue.append({"id": cid, "op": op, "args": args})
                 _results[cid] = {"status": "queued", "data": None, "ts": time.time()}
+                _trim_results_locked()
                 _cond.notify_all()
             return self._json(200, {"id": cid, "status": "queued"})
         return self._json(404, {"error": "not found"})
@@ -295,6 +439,8 @@ class Handler(BaseHTTPRequestHandler):
                 ln = struct.unpack(">H", self._read_exact(2))[0]
             elif ln == 127:
                 ln = struct.unpack(">Q", self._read_exact(8))[0]
+            if ln > MAX_WS_FRAME:
+                return  # oversized frame: drop the connection
             mask = self._read_exact(4) if masked else None
             payload = self._read_exact(ln) if ln else b""
             if mask:
@@ -316,6 +462,8 @@ class Handler(BaseHTTPRequestHandler):
                     frag_op = op
                 else:
                     frag += payload
+                if len(frag) > MAX_WS_FRAME:
+                    return  # oversized fragmented message
                 if fin:
                     if frag_op == 0x1:
                         self._ws_message(bytes(frag).decode("utf-8", "replace"))
@@ -336,24 +484,25 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         cleanup()
         if u.path.startswith("/agent/"):
-            if not self._auth(AGENT_TOKEN):
-                return self._json(401, {"error": "unauthorized"})
+            if not self._guard(AGENT_TOKEN):
+                return
             return self._agent_get(u.path, qs)
         if u.path.startswith("/device/"):
-            if not self._auth(DEVICE_TOKEN):
-                return self._json(401, {"error": "unauthorized"})
+            if not self._guard(DEVICE_TOKEN):
+                return
             return self._device_get(u.path)
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
         u = urlparse(self.path)
+        cleanup()
         if u.path.startswith("/agent/"):
-            if not self._auth(AGENT_TOKEN):
-                return self._json(401, {"error": "unauthorized"})
+            if not self._guard(AGENT_TOKEN):
+                return
             return self._agent_post(u.path)
         if u.path.startswith("/device/"):
-            if not self._auth(DEVICE_TOKEN):
-                return self._json(401, {"error": "unauthorized"})
+            if not self._guard(DEVICE_TOKEN):
+                return
             return self._device_post(u.path)
         return self._json(404, {"error": "not found"})
 
