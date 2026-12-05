@@ -1,0 +1,28 @@
+# Caddyfile のテンプレート（ハウス＋ / House-Link 中継用）
+#
+# 置き場所: サーバーの ~/Caddyfile
+# 置き換えるもの:
+#   YOUR_DOMAIN  … 自分のドメイン（例: yourname.duckdns.org）
+#   /home/YOUR_USER/www … サーバー上の www フォルダの絶対パス
+#
+# 役割:
+#   /.well-known/assetlinks.json と /wake は静的ファイルとして配信し、
+#   それ以外は全部 relay.py (127.0.0.1:18797) へ中継する。
+#   証明書は Caddy が Let's Encrypt から自動で取得・更新する。
+
+YOUR_DOMAIN {
+    @assetlinks path /.well-known/assetlinks.json
+    handle @assetlinks {
+        root * /home/YOUR_USER/www
+        file_server
+    }
+    @wake path /wake
+    handle @wake {
+        root * /home/YOUR_USER/www
+        rewrite * /wake.html
+        file_server
+    }
+    handle {
+        reverse_proxy 127.0.0.1:18797
+    }
+}
