@@ -107,9 +107,22 @@ Android アプリ「ハウス＋」の中のリンクブラウザ
    - `build-tools/34.0.0/`（Android SDK Build-Tools 34.0.0）
    - 取得元は Google 公式です。まずコマンドラインツール
      https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-     を取得して展開し、その中の `sdkmanager` で
-     `sdkmanager "platforms;android-34" "build-tools;34.0.0"` と入れると、
-     必要な2つがそろいます。
+     を取得し、次のように配置してから `sdkmanager` で必要な2つを入れます。
+     zip の中身は `cmdline-tools/` というフォルダで、そのままでは
+     `sdkmanager` が正しく動かないため、`cmdline-tools/latest/` という
+     配置に直すのが作法です。
+
+     ```bash
+     mkdir -p ~/workspace/tools/android-sdk/cmdline-tools
+     cd ~/workspace/tools/android-sdk/cmdline-tools
+     unzip <ダウンロードした commandlinetools-linux-11076708_latest.zip>
+     mv cmdline-tools latest
+     ~/workspace/tools/android-sdk/cmdline-tools/latest/bin/sdkmanager \
+       --sdk_root=$HOME/workspace/tools/android-sdk \
+       "platforms;android-34" "build-tools;34.0.0"
+     # ライセンスを聞かれたら yes で進めてください
+     # （yes | sdkmanager --sdk_root=... --licenses でも可）
+     ```
    - sdkmanager を使わず zip を直接置く場合は、次の2ファイルを取得して展開し、
      中身を上記のフォルダ構成（`platforms/android-34/`、`build-tools/34.0.0/`）に
      なるよう配置してください。
@@ -302,6 +315,12 @@ chmod +x build.sh
 
 1. キットの `relay/assetlinks.json.template` を使い、`YOUR_CERT_SHA256_FINGERPRINT` を
    2-2 で控えた SHA-256 の値（コロン区切り大文字）に置き換えてください。
+   なお、ビルドの最後に表示される digest は「コロンなし・小文字」の英数字列です。
+   そのまま貼らず、次の1行でコロン区切り大文字に変換してから使ってください。
+
+   ```bash
+   echo '<控えた digest>' | sed 's/../&:/g; s/:$//' | tr 'a-f' 'A-F'
+   ```
 2. できあがったものを、サーバーの `~/www/.well-known/assetlinks.json` に置いてください。
 3. 確認します：
 
@@ -372,6 +391,11 @@ curl -s "https://YOUR_DOMAIN/agent/v1/result?id=<id>" \
   -H "Authorization: Bearer <エージェント用トークン>"
 # → {"status":"done", ...} になっていれば一往復が成立
 ```
+
+- (a) の待ち受けは約25秒でタイムアウトし、`{"cmd": null}` が返って終わります。
+  その場合は (a) をもう一度実行して、待ち直してください。
+  (b) の命令は、(a) が待っている間に送るのが確実です
+  （命令は中継のキューに残るので、多少の前後は問題ありません）。
 
 ### 4-2. 実機テスト
 
