@@ -1,0 +1,1 @@
+v0.2 - House with House-Link: the Muse inside can operate the link browser (open, read, tap, type, submit, screenshot, back) through your relay server.

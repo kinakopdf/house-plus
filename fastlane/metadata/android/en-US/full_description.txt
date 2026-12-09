@@ -1,0 +1,8 @@
+House+ adds the House-Link mechanism to "House", a browser dedicated to muse.ai. Ask the Muse inside House to open and read a page, and the dedicated link browser on your phone actually opens it and returns the text.
+
+Available operations: open, read, tap, type, submit forms, take a screenshot, and go back.
+
+House+ requires your own always-on relay server. The system consists of three parts: your relay server, this app, and a connector registration for your Muse. An official APK is available from GitHub Releases; a build-it-yourself kit is also provided.
+
+This is an unofficial tool made by an individual, not an official Meta app.
+Source code is available under AGPL-3.0.
